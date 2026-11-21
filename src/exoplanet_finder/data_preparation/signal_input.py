@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from exoplanet_finder.data_preparation.detrend import flatten_lightcurve
-from exoplanet_finder.data_preparation.folding import bin_curve, fold
+from exoplanet_finder.data_preparation.folding import EmptyWindowError, bin_curve, fold
 from exoplanet_finder.data_preparation.transit_math import (
     transit_numbers,
     transit_window_bounds,
@@ -17,11 +17,12 @@ def bin_or_fill(
 ) -> tuple[np.ndarray, bool]:
     """Bin a folded light curve, or return flat filler if the window has no data.
 
-    Calls ``bin_curve()``. If it raises ``ValueError`` (no usable point in
-    ``[low, high)``), this returns ``n_bins`` values of 1.0, the flat
-    baseline of a normalized light curve, and marks the result as filled.
-    Only ``ValueError`` is caught, so genuine bugs (e.g. ``TypeError``) still
-    surface.
+    Calls ``bin_curve()``. If it raises ``EmptyWindowError`` (no usable
+    point in ``[low, high)``), this returns ``n_bins`` values of 1.0, the
+    flat baseline of a normalized light curve, and marks the result as
+    filled. Only ``EmptyWindowError`` is caught: any other error, including
+    other ``ValueError``s, still surfaces, so a bug can't turn real data
+    into silent filler.
 
     Args:
         folded: Array of shape (N, 2) with phase and flux, as for
@@ -36,7 +37,7 @@ def bin_or_fill(
     """
     try:
         return (bin_curve(folded, n_bins, low, high), False)
-    except ValueError:
+    except EmptyWindowError:
         return (np.ones((n_bins,)), True)
 
 

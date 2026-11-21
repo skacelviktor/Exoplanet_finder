@@ -103,6 +103,20 @@ def test_bin_or_fill_does_not_hide_other_errors():
         bin_or_fill(folded, n_bins="4", low=0.0, high=2.0)
 
 
+def test_bin_or_fill_does_not_hide_value_errors_that_are_not_an_empty_window(monkeypatch):
+    # Arrange: the bug found in the subset run. Masked flux made bin_curve()
+    # fail with a ValueError that has nothing to do with an empty window.
+    def broken_bin_curve(*args, **kwargs):
+        raise ValueError("could not broadcast input array from shape (200,) into shape (196,)")
+
+    monkeypatch.setattr(signal_input, "bin_curve", broken_bin_curve)
+    folded = np.column_stack([[0.5], [1.0]])
+
+    # Act / Assert: it must surface, not become filler.
+    with pytest.raises(ValueError, match="broadcast"):
+        bin_or_fill(folded, n_bins=4, low=0.0, high=2.0)
+
+
 # ----------------------------------------------------- build_signal_input()
 
 

@@ -7,7 +7,7 @@ column 0 is time (or phase, after folding) and column 1 is flux.
 import numpy as np
 import pytest
 
-from exoplanet_finder.data_preparation.folding import bin_curve, fold
+from exoplanet_finder.data_preparation.folding import EmptyWindowError, bin_curve, fold
 
 
 def make_curve(times, fluxes):
@@ -229,8 +229,13 @@ def test_bin_curve_raises_when_window_has_no_usable_points(phases, fluxes):
     folded = make_curve(phases, fluxes)
 
     # Act / Assert
-    with pytest.raises(ValueError):
+    with pytest.raises(EmptyWindowError):
         bin_curve(folded, n_bins=2, low=0.0, high=2.0)
+
+
+def test_empty_window_error_is_a_value_error():
+    # Code that catches ValueError (e.g. older callers) still catches it.
+    assert issubclass(EmptyWindowError, ValueError)
 
 
 # -------------------------------------------------- fold() + bin_curve()

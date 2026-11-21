@@ -13,6 +13,10 @@ Typical use::
 import numpy as np
 
 
+class EmptyWindowError(ValueError):
+    """Raised when a transit window contains no valid points."""
+
+
 def fold(light_curve: np.ndarray, period: float, t0: float) -> np.ndarray:
     """Phase-fold a light curve so every transit lands at phase 0.
 
@@ -74,7 +78,8 @@ def _get_mean_from_nearest_points(left: float | None, right: float | None) -> fl
     Returns:
         The average of ``left`` and ``right``. If only one side exists, that
         side's value. If both are None, returns None; ``bin_curve()`` never
-        lets that happen, because it raises ValueError when no bin has data.
+        lets that happen, because it raises EmptyWindowError when no bin
+        has data.
     """
     if left is None:
         return right  # ty: ignore[invalid-explicit-return]
@@ -122,8 +127,9 @@ def bin_curve(folded: np.ndarray, n_bins: int, low: float, high: float) -> np.nd
         ``low + (k + 0.5) * width``.
 
     Raises:
-        ValueError: If no point with a non-NaN flux falls inside
-            ``[low, high)``.
+        EmptyWindowError: If no point with a non-NaN flux falls inside
+            ``[low, high)``. It is a subclass of ``ValueError``, so code
+            that catches ``ValueError`` still catches it.
     """
     # get the splits from the bins
     width = (high - low) / n_bins
@@ -140,7 +146,7 @@ def bin_curve(folded: np.ndarray, n_bins: int, low: float, high: float) -> np.nd
     valid = count > 0
 
     if not np.any(valid):
-        raise ValueError("No valid points inside [low, high).")
+        raise EmptyWindowError("No valid points inside [low, high).")
 
     means[valid] = sums[valid] / count[valid]
 

@@ -43,7 +43,8 @@ src/exoplanet_finder/
   download_data/        KOI table and Kepler light-curve downloads
   visualizations/       plotting helpers
   paths.py              project data paths
-tests/                  pytest tests
+scripts/                command-line scripts (build_subset.py: build a small test dataset)
+tests/                  pytest tests (slow ones: uv run pytest -m slow)
 notebooks/              data exploration
 data/                   downloaded data (not committed)
 ```

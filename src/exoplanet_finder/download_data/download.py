@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import lightkurve as lk
+import numpy as np
 import pandas as pd
 import requests
 from lightkurve.utils import LightkurveError
@@ -238,6 +239,10 @@ def get_lightcurve(kepid: int, path: str | Path) -> lk.LightCurve:
     downloads it with ``download_lightcurve()``, which also writes the
     marker, so the next call loads from disk.
 
+    Either way, values lightkurve marked as bad (masked) are turned into NaN
+    in ``flux`` and ``flux_err``, so the result holds plain numbers that
+    numpy code can use; ``bin_curve()`` drops NaN points.
+
     Args:
         kepid: Kepler Input Catalog ID of the star (KOI ``kepid``).
         path: Folder for the downloaded files, e.g. ``LIGHT_CURVES_DIR``.
@@ -257,6 +262,12 @@ def get_lightcurve(kepid: int, path: str | Path) -> lk.LightCurve:
     """
     kepid = int(kepid)
     if is_download_complete(kepid, path):
-        return load_lightcurve_from_disk(kepid, path)
+        lc = load_lightcurve_from_disk(kepid, path)
+    else:
+        lc = download_lightcurve(kepid, path)
 
-    return download_lightcurve(kepid, path)
+    return lk.LightCurve(
+        time=lc.time,
+        flux=np.ma.filled(lc.flux.value, np.nan),
+        flux_err=np.ma.filled(lc.flux_err.value, np.nan),
+    )
