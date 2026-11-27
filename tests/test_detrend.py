@@ -7,8 +7,9 @@ box-shaped dips, sampled at Kepler's long cadence.
 import lightkurve as lk
 import numpy as np
 import pandas as pd
+import pytest
 
-from exoplanet_finder.data_preparation.detrend import flatten_lightcurve
+from exoplanet_finder.data_preparation.detrend import NoBaselineError, flatten_lightcurve
 
 KEPLER_CADENCE_DAYS = 0.0204  # ~29.4 minutes
 
@@ -84,6 +85,29 @@ def test_flatten_lightcurve_protects_every_listed_signal():
     for (_, _, _, depth), dip in zip(signals, dips):
         measured_depth = 1.0 - np.median(flat.flux.value[dip])
         assert abs(measured_depth - depth) < 0.05 * depth
+
+
+@pytest.mark.parametrize(
+    "signals",
+    [
+        # Like K06549.01: a catalog duration (0.58 d) longer than the orbit (0.54 d).
+        [(0.54, 0.1, 0.58, 0.001)],
+        # Like K08013.01: primary and secondary masks, each half an orbit wide.
+        [(0.856, 0.1, 0.43, 0.001), (0.856, 0.1 + 0.428, 0.43, 0.0)],
+    ],
+    ids=["dip longer than orbit", "primary and secondary cover the orbit"],
+)
+def test_flatten_lightcurve_names_the_cause_when_the_masks_cover_every_point(signals):
+    # Arrange
+    lc, _ = make_star(signals)
+
+    # Act / Assert: a clear error instead of scipy's "cannot reshape array of size 0".
+    with pytest.raises(NoBaselineError, match="no point is left outside the transits"):
+        flatten_lightcurve(lc, *signal_series(signals))
+
+
+def test_no_baseline_error_is_a_value_error():
+    assert issubclass(NoBaselineError, ValueError)
 
 
 def test_flatten_lightcurve_leaves_input_unchanged():

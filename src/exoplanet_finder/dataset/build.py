@@ -29,6 +29,23 @@ from exoplanet_finder.data_preparation.transform_units import hours_to_days
 from exoplanet_finder.download_data.download import get_lightcurve
 
 
+def _raise_if_ctrl_c(err: Exception) -> None:
+    """Raise ``KeyboardInterrupt`` if ``err`` is a Ctrl+C that a library disguised.
+
+    lightkurve's ``lk.read()`` catches every exception, Ctrl+C included, and
+    raises ``LightkurveError("... This file may be corrupt ...")`` from it.
+    The per-KOI ``except Exception`` would then log a healthy file as corrupt
+    and go on instead of stopping. This walks the chain of causes.
+    """
+    cause: BaseException | None = err
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, KeyboardInterrupt):
+            raise KeyboardInterrupt from err
+        seen.add(id(cause))
+        cause = cause.__cause__ or cause.__context__
+
+
 def select_training_kois(table: pd.DataFrame) -> pd.DataFrame:
     """Return the KOIs used for training, with their labels.
 
@@ -273,8 +290,9 @@ def build_dataset(
            ``append_example()``.
         4. Any ``Exception`` for one KOI is written to the log with
            ``log_failure()`` and the loop moves on. ``KeyboardInterrupt``
-           (Ctrl+C) is not caught: stop any time, then call this again to
-           continue.
+           (Ctrl+C) is not caught, even when a library wraps it in another
+           error (lightkurve reports it as a corrupt file): stop any time,
+           then call this again to continue.
 
     Args:
         kois: Training KOIs from ``select_training_kois()``.
@@ -348,6 +366,7 @@ def build_dataset(
             saved.add(kepoi_name)
             successed_saved += 1
         except Exception as err:  # noqa: BLE001
+            _raise_if_ctrl_c(err)
             log_failure(log_path, kepoi_name, kepid, err)
             failed += 1
 
@@ -430,6 +449,7 @@ def retry_failures(
             )
             successed_saved += 1
         except Exception as err:  # noqa: BLE001
+            _raise_if_ctrl_c(err)
             log_failure(log_path, kepoi_name, kepid, err)
             failed += 1
 

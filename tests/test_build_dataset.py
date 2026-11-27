@@ -12,6 +12,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from lightkurve.utils import LightkurveError
 
 from exoplanet_finder.dataset import build
 from exoplanet_finder.dataset.build import (
@@ -279,12 +280,22 @@ class FakePipeline:
     def __init__(self):
         self.failing_kepids = set()
         self.interrupt_on = None
+        self.disguised_interrupt_kepid = None
         self.built = []
         self.star_kois_seen = {}
 
     def get_lightcurve(self, kepid, path):
         if kepid in self.failing_kepids:
             raise LookupError(f"No Kepler long-cadence light curves for KIC {kepid}")
+        if kepid == self.disguised_interrupt_kepid:
+            # What lk.read() does with Ctrl+C: it catches every exception.
+            try:
+                raise KeyboardInterrupt
+            except BaseException as exc:
+                raise LightkurveError(
+                    "Error in reading Data product kplr.fits of type KeplerLightCurve .\n"
+                    "This file may be corrupt due to an interrupted download."
+                ) from exc
         return f"light curve of KIC {kepid}"
 
     def build_signal_input(self, koi, star_kois, light_curve, n_bins, n_durations):
@@ -399,6 +410,33 @@ def test_build_dataset_refuses_a_file_built_with_other_settings(setup):
     with pytest.raises(ValueError):
         run(build_dataset, n_bins=N_BINS + 2)
     assert read_dataset(paths["h5"])["kepoi_name"] == ["K00001.01", "K00002.01"]
+
+
+def test_build_dataset_stops_on_ctrl_c_that_lightkurve_reports_as_a_corrupt_file(setup):
+    # Arrange: Ctrl+C while lk.read() reads star 103's files.
+    pipeline, _, paths, run = setup
+    pipeline.disguised_interrupt_kepid = 103
+
+    # Act / Assert: the build stops instead of logging a "corrupt file" and going on.
+    with pytest.raises(KeyboardInterrupt):
+        run(build_dataset)
+    assert read_dataset(paths["h5"])["kepoi_name"] == ["K00001.01", "K00002.01"]
+    assert not paths["log"].exists()
+
+
+def test_retry_failures_stops_on_ctrl_c_that_lightkurve_reports_as_a_corrupt_file(setup):
+    # Arrange: star 102 failed in the main run; Ctrl+C arrives during its retry.
+    pipeline, _, paths, run = setup
+    pipeline.failing_kepids = {102}
+    run(build_dataset)
+    pipeline.failing_kepids = set()
+    pipeline.disguised_interrupt_kepid = 102
+
+    # Act / Assert: no second log row, the KOI stays a failure to retry later.
+    with pytest.raises(KeyboardInterrupt):
+        run(retry_failures)
+    assert [r["kepoi_name"] for r in read_log(paths["log"])] == ["K00002.01"]
+    assert read_failed_kois(paths["log"], paths["h5"]) == ["K00002.01"]
 
 
 def test_retry_failures_processes_only_logged_failures(setup):

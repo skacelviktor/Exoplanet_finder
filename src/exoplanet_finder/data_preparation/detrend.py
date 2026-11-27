@@ -4,6 +4,10 @@ import lightkurve as lk
 import pandas as pd
 
 
+class NoBaselineError(ValueError):
+    """The transit masks cover the whole light curve, so there is nothing to flatten with."""
+
+
 def flatten_lightcurve(
     lc: lk.LightCurve,
     periods: pd.Series,
@@ -29,9 +33,22 @@ def flatten_lightcurve(
     Returns:
         A new light curve with the drift divided out (flux close to 1 outside
         the transits). The input light curve is not modified.
+
+    Raises:
+        NoBaselineError: If the masks cover every point, e.g. a catalog
+            duration longer than the period, or a primary and a secondary
+            mask that together span the whole orbit. ``lc.flatten()`` would
+            otherwise fail with scipy's "cannot reshape array of size 0".
     """
     mask = lc.create_transit_mask(
         period=periods, transit_time=transit_times, duration=durations_days
     )
+    if mask.all():
+        raise NoBaselineError(
+            "The transit masks cover the whole light curve, so no point is left "
+            "outside the transits to measure the drift from (periods "
+            f"{[round(float(p) * 24, 2) for p in periods]} h, durations "
+            f"{[round(float(d) * 24, 2) for d in durations_days]} h)."
+        )
 
     return lc.flatten(mask=mask)
