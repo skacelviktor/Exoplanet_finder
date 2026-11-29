@@ -14,6 +14,7 @@ dependencies = [
     "pandas>=2.3.3",
     "requests>=2.34.2",
     "scikit-learn>=1.9.1",
+    "torch>=2.11",
     "tqdm>=4.70.1",
 ]
 
@@ -32,3 +33,13 @@ markers = [
     "slow: needs the network or takes long; run with `uv run pytest -m slow`",
 ]
 addopts = "-m 'not slow'"
+
+# PyTorch from its CUDA 12.8 index: the default (CUDA 13.2) build crashes on
+# this WSL setup with a GTX 1650 as soon as it touches the GPU.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
