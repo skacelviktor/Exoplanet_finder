@@ -40,4 +40,14 @@ def scale_by_std(channels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         ``log_std`` is (N,) float32, ``log10(max(std, MIN_STD))``, always a
         finite number (flat examples get ``log10(MIN_STD)`` = -6).
     """
-    raise NotImplementedError("scale_by_std() is not written yet")
+    stds = np.std(channels, axis=(1, 2), dtype=np.float32)
+
+    scaled = (channels - 1).astype(np.float32)
+
+    logs = np.log10(np.maximum(stds, MIN_STD), dtype=np.float32)
+
+    for i in range(len(scaled)):
+        if stds[i] >= MIN_STD:
+            scaled[i] = scaled[i] / stds[i]
+
+    return (scaled, logs)
