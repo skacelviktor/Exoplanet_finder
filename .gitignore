@@ -21,6 +21,9 @@ data/*
 # VibeWise learning-mode notes. Delete this line to commit them.
 .vibe-wise/
 
+# graphify knowledge graph output
+graphify-out/
+
 # OS files
 .DS_Store
 Thumbs.db
