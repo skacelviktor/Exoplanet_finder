@@ -1,5 +1,7 @@
 """Tests for exoplanet_finder.model.train (small fake data, on the CPU)."""
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -9,10 +11,15 @@ from torch import nn
 from exoplanet_finder.dataset.scaling import scale_by_std
 from exoplanet_finder.model.cnn import ExoplanetCNN
 from exoplanet_finder.model.train import (
+    FINETUNE_EPOCHS,
+    FINETUNE_LEARNING_RATE,
+    MIN_LEARNING_RATE,
     X_EXTRA_ORDER,
+    _train_one_epoch,
     evaluate,
     make_inputs,
     positive_weight,
+    recalibrate_batchnorm,
     train,
 )
 
@@ -67,6 +74,51 @@ class FixedLogits(nn.Module):
     def forward(self, x_seq, x_extra):
         self.calls.append({"training": self.training, "grad": torch.is_grad_enabled()})
         return self.logits + 0 * self.dummy
+
+
+class RecordingModel(nn.Module):
+    """A fake model with one logit w for every KOI; remembers each batch's row numbers (x_extra[:, 0])."""
+
+    def __init__(self):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(1))
+        self.batches = []
+        self.modes = []
+
+    def forward(self, x_seq, x_extra):
+        self.batches.append(x_extra[:, 0].long().tolist())
+        self.modes.append(self.training)
+        return self.w + 0 * x_extra[:, 0]
+
+
+def numbered_inputs(n, n_planets):
+    """eval_inputs() with the first n_planets rows as planets and each row's number in x_extra[:, 0]."""
+    inputs = eval_inputs([1.0] * n_planets + [0.0] * (n - n_planets))
+    inputs["x_extra"][:, 0] = torch.arange(n, dtype=torch.float32)
+    return inputs
+
+
+def one_epoch(model, inputs, lr, loss_function=None, seed=0):
+    """Run _train_one_epoch with plain SGD and batches of 32."""
+    optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+    loss_function = loss_function or nn.BCEWithLogitsLoss()
+    return _train_one_epoch(model, inputs, loss_function, optimizer, 32, torch.Generator().manual_seed(seed))
+
+
+def bn_layers(model):
+    return [m for m in model.modules() if isinstance(m, nn.BatchNorm1d)]
+
+
+def inputs_reaching_batchnorm(model, inputs):
+    """What reaches each BatchNorm layer in evaluation mode (dropout off), in order."""
+    seen = []
+    hooks = [layer.register_forward_hook(lambda layer, args, out: seen.append(args[0])) for layer in bn_layers(model)]
+    model.eval()
+    with torch.no_grad():
+        model(inputs["x_seq"], inputs["x_extra"])
+    for hook in hooks:
+        hook.remove()
+    return seen
 
 
 # ---------------------------------------------------------- make_inputs()
@@ -157,7 +209,129 @@ def test_evaluate_runs_in_eval_mode_without_gradients():
     assert model.calls and all(not c["training"] and not c["grad"] for c in model.calls)
 
 
+# ------------------------------------------------------ _train_one_epoch()
+
+
+def test_train_one_epoch_uses_every_example_once_in_shuffled_batches():
+    # Arrange: 70 rows in batches of 32 -> 32, 32, 6.
+    model = RecordingModel()
+
+    # Act
+    one_epoch(model, numbered_inputs(70, 20), lr=0.0)
+
+    # Assert
+    rows = [row for batch in model.batches for row in batch]
+    assert [len(batch) for batch in model.batches] == [32, 32, 6]
+    assert sorted(rows) == list(range(70)) and rows != list(range(70))
+    assert all(model.modes)
+
+
+def test_train_one_epoch_takes_its_order_from_the_generator():
+    def batches(seed):
+        model = RecordingModel()
+        one_epoch(model, numbered_inputs(70, 20), lr=0.0, seed=seed)
+        return model.batches
+
+    assert batches(0) == batches(0)
+    assert batches(0) != batches(1)
+
+
+def test_train_one_epoch_returns_the_average_of_the_batch_losses():
+    # Arrange: a learning rate of 0 keeps every logit at 0, so a planet's loss is
+    # pos_weight * log(2) and a non-planet's is log(2).
+    model = RecordingModel()
+    inputs = numbered_inputs(70, 20)
+    loss_function = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(2.5))
+
+    # Act
+    loss = one_epoch(model, inputs, lr=0.0, loss_function=loss_function)
+
+    # Assert: the 6-row batch counts as much as each 32-row batch.
+    per_koi = torch.where(inputs["y"] == 1, 2.5 * math.log(2), math.log(2))
+    expected = np.mean([per_koi[batch].mean().item() for batch in model.batches])
+    assert type(loss) is float
+    assert loss == pytest.approx(expected, rel=1e-5)
+
+
+def test_train_one_epoch_updates_the_weights():
+    # Arrange: 16 planets in 64 rows and no class weight, so the shared logit should go down.
+    model = RecordingModel()
+
+    # Act
+    one_epoch(model, numbered_inputs(64, 16), lr=1.0)
+
+    # Assert
+    assert model.w.item() < 0
+
+
+# -------------------------------------------------- recalibrate_batchnorm()
+
+
+def test_recalibrate_batchnorm_uses_the_statistics_seen_with_dropout_off():
+    # Arrange: strong dropout makes the averages collected in training mode clearly off.
+    train_inputs, _ = split_inputs(fake_data())
+    torch.manual_seed(0)
+    model = ExoplanetCNN(conv_dropout=0.5, dense_dropout=0.5).train()
+    with torch.no_grad():
+        for _ in range(10):
+            model(train_inputs["x_seq"], train_inputs["x_extra"])
+    stale = [layer.running_var.clone() for layer in bn_layers(model)]
+
+    # Act
+    recalibrate_batchnorm(model, train_inputs)
+
+    # Assert: each layer's averages are the mean and variance of what reaches it.
+    seen = inputs_reaching_batchnorm(model, train_inputs)
+    assert len(seen) == 4
+    for layer, values in zip(bn_layers(model), seen):
+        torch.testing.assert_close(layer.running_mean, values.mean(dim=(0, 2)), rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(layer.running_var, values.var(dim=(0, 2)), rtol=1e-3, atol=1e-3)
+    changed = [not torch.allclose(old, layer.running_var, rtol=1e-2) for old, layer in zip(stale, bn_layers(model))]
+    assert all(changed[1:])
+
+
+def test_recalibrate_batchnorm_makes_one_pass_without_gradients_or_cudnn():
+    # Arrange: record the state at each forward call.
+    train_inputs, _ = split_inputs(fake_data())
+    torch.manual_seed(0)
+    model = ExoplanetCNN()
+    calls = []
+    model.register_forward_pre_hook(
+        lambda module, args: calls.append((len(args[0]), torch.is_grad_enabled(), torch.backends.cudnn.enabled))
+    )
+
+    # Act
+    recalibrate_batchnorm(model, train_inputs)
+
+    # Assert: all 160 training rows at once, no gradients, cuDNN off (switched back on afterwards).
+    assert calls == [(160, False, False)]
+    assert torch.backends.cudnn.enabled
+
+
+def test_recalibrate_batchnorm_changes_only_the_running_statistics():
+    # Arrange
+    train_inputs, _ = split_inputs(fake_data())
+    torch.manual_seed(0)
+    model = ExoplanetCNN().train()
+    weights = {name: p.detach().clone() for name, p in model.named_parameters()}
+
+    # Act
+    recalibrate_batchnorm(model, train_inputs)
+
+    # Assert: weights untouched, no gradients, evaluation mode, momentum back to 0.1.
+    for name, parameter in model.named_parameters():
+        assert torch.equal(parameter, weights[name]), name
+        assert parameter.grad is None, name
+    assert not any(m.training for m in model.modules())
+    assert all(layer.momentum == pytest.approx(0.1) for layer in bn_layers(model))
+
+
 # ----------------------------------------------------------------- train()
+
+
+def test_finetune_defaults():
+    assert FINETUNE_EPOCHS == 5
+    assert FINETUNE_LEARNING_RATE == MIN_LEARNING_RATE
 
 
 def test_training_learns_an_easy_task(tmp_path):
@@ -166,7 +340,9 @@ def test_training_learns_an_easy_task(tmp_path):
     torch.manual_seed(0)
 
     # Act
-    history = train(ExoplanetCNN(), train_inputs, val_inputs, tmp_path / "best.pt", max_epochs=15, patience=15)
+    history = train(
+        ExoplanetCNN(), train_inputs, val_inputs, tmp_path / "best.pt", max_epochs=15, patience=15, finetune_epochs=0
+    )
 
     # Assert
     assert [row["epoch"] for row in history] == list(range(1, 16))
@@ -181,7 +357,9 @@ def test_early_stopping_ends_training_when_nothing_can_be_learned(tmp_path):
     torch.manual_seed(0)
 
     # Act
-    history = train(ExoplanetCNN(), train_inputs, val_inputs, tmp_path / "best.pt", max_epochs=40, patience=3)
+    history = train(
+        ExoplanetCNN(), train_inputs, val_inputs, tmp_path / "best.pt", max_epochs=40, patience=3, finetune_epochs=0
+    )
 
     # Assert: stops exactly `patience` epochs after the (first) best epoch.
     best_epoch = max(history, key=lambda row: row["val_f1"])["epoch"]
@@ -231,7 +409,9 @@ def test_learning_rate_follows_the_cosine_schedule(tmp_path):
     torch.manual_seed(0)
 
     # Act
-    history = train(ExoplanetCNN(), train_inputs, val_inputs, tmp_path / "best.pt", max_epochs=10, patience=10)
+    history = train(
+        ExoplanetCNN(), train_inputs, val_inputs, tmp_path / "best.pt", max_epochs=10, patience=10, finetune_epochs=0
+    )
 
     # Assert: starts at 1e-3, never rises, ends close to the minimum (2.5e-5 in epoch 10).
     lrs = [row["lr"] for row in history]
@@ -239,3 +419,96 @@ def test_learning_rate_follows_the_cosine_schedule(tmp_path):
     assert lrs[0] == pytest.approx(1e-3)
     assert all(later < earlier for earlier, later in zip(lrs, lrs[1:]))
     assert lrs[-1] < 1e-4
+
+
+@pytest.mark.parametrize("bn_recalibration", [True, False])
+def test_train_recalibrates_batchnorm_only_when_asked(tmp_path, bn_recalibration):
+    # Arrange
+    train_inputs, val_inputs = split_inputs(fake_data())
+    torch.manual_seed(0)
+    model = ExoplanetCNN()
+
+    # Act
+    train(
+        model, train_inputs, val_inputs, tmp_path / "best.pt",
+        max_epochs=3, patience=3, finetune_epochs=0, bn_recalibration=bn_recalibration,
+    )
+    after_training = [layer.running_var.clone() for layer in bn_layers(model)]
+    recalibrate_batchnorm(model, train_inputs)
+
+    # Assert: with recalibration, the kept model already has the recalibrated averages.
+    unchanged = all(
+        torch.allclose(old, layer.running_var, rtol=1e-5, atol=1e-7)
+        for old, layer in zip(after_training, bn_layers(model))
+    )
+    assert unchanged == bn_recalibration
+
+
+# ------------------------------------------------- low-learning-rate phase
+
+
+def test_finetune_phase_adds_epochs_at_its_own_learning_rate(tmp_path):
+    # Arrange: pure noise, so the main loop stops early.
+    train_inputs, val_inputs = split_inputs(fake_data(separable=False))
+    torch.manual_seed(0)
+
+    # Act
+    history = train(
+        ExoplanetCNN(), train_inputs, val_inputs, tmp_path / "best.pt",
+        max_epochs=40, patience=3, finetune_epochs=2, finetune_lr=1e-4,
+    )
+
+    # Assert: the main loop still stops `patience` epochs after its best epoch; 2 phase epochs follow.
+    main, phase = history[:-2], history[-2:]
+    best_main = max(main, key=lambda row: row["val_f1"])["epoch"]
+    assert len(main) == best_main + 3
+    assert [row["epoch"] for row in history] == list(range(1, len(history) + 1))
+    assert [row["lr"] for row in phase] == [pytest.approx(1e-4)] * 2
+    assert all(row["lr"] > 1e-4 for row in main)
+
+
+def test_finetune_phase_starts_from_the_best_epoch_and_runs_all_its_epochs(tmp_path):
+    # Arrange: pure noise, so the last main epoch differs from the best one.
+    train_inputs, val_inputs = split_inputs(fake_data(separable=False))
+    torch.manual_seed(0)
+    path = tmp_path / "best.pt"
+
+    # Act: a learning rate of 0 keeps the weights the phase starts from.
+    history = train(
+        ExoplanetCNN(), train_inputs, val_inputs, path,
+        max_epochs=40, patience=3, finetune_epochs=4, finetune_lr=0.0,
+    )
+
+    # Assert: all 4 phase epochs run (more than `patience`) and score exactly like the best epoch ...
+    main, phase = history[:-4], history[-4:]
+    best = max(main, key=lambda row: row["val_f1"])
+    assert len(main) == best["epoch"] + 3
+    for row in phase:
+        assert row["val_loss"] == pytest.approx(best["val_loss"], rel=1e-5)
+        assert row["val_f1"] == pytest.approx(best["val_f1"])
+    assert main[-1]["val_loss"] != pytest.approx(best["val_loss"], rel=1e-5)
+    # ... and an F1 that is only equal doesn't replace the saved best epoch.
+    assert torch.load(path)["epoch"] == best["epoch"]
+
+
+def test_finetune_phase_keeps_an_epoch_that_beats_the_best(tmp_path):
+    # Arrange: one main epoch at a tiny learning rate leaves the model poor; the phase learns fast.
+    train_inputs, val_inputs = split_inputs(fake_data())
+    torch.manual_seed(0)
+    model = ExoplanetCNN()
+    path = tmp_path / "best.pt"
+
+    # Act
+    history = train(
+        model, train_inputs, val_inputs, path,
+        max_epochs=1, lr=1e-6, finetune_epochs=5, finetune_lr=1e-2,
+    )
+
+    # Assert: the best epoch is in the phase, it was saved, and the model ends with its weights.
+    best = max(history, key=lambda row: row["val_f1"])
+    saved = torch.load(path)
+    assert len(history) == 6
+    assert best["epoch"] > 1 and best["val_f1"] > history[0]["val_f1"]
+    assert saved["epoch"] == best["epoch"]
+    for name, tensor in model.state_dict().items():
+        assert torch.equal(tensor, saved["model_state"][name]), name

@@ -8,6 +8,11 @@ and that model's scores on the test part.
 Run from the project root:
     uv run python scripts/train.py
     uv run python scripts/train.py --max-epochs 20 --device cpu
+    uv run python scripts/train.py --finetune-lr 1e-4 --seed 3
+
+The training from before conv dropout, the low-learning-rate phase and
+BatchNorm recalibration were added:
+    uv run python scripts/train.py --conv-dropout 0 --finetune-epochs 0 --no-bn-recalibration
 """
 
 import argparse
@@ -17,9 +22,11 @@ import torch
 
 from exoplanet_finder.dataset.load import load_dataset
 from exoplanet_finder.dataset.split import indices_for, load_split
-from exoplanet_finder.model.cnn import ExoplanetCNN
+from exoplanet_finder.model.cnn import CONV_DROPOUT, DENSE_DROPOUT, ExoplanetCNN
 from exoplanet_finder.model.train import (
     BATCH_SIZE,
+    FINETUNE_EPOCHS,
+    FINETUNE_LEARNING_RATE,
     LEARNING_RATE,
     MAX_EPOCHS,
     MIN_LEARNING_RATE,
@@ -130,6 +137,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="probability from which a KOI counts as planet on the test set",
         type=float,
     )
+    parser.add_argument(
+        "--bn-recalibration",
+        action=argparse.BooleanOptionalAction,
+        help="recompute the BatchNorm averages with dropout off before each validation check",
+        default=True,
+    )
+    parser.add_argument(
+        "--conv-dropout",
+        default=CONV_DROPOUT,
+        help="share of channels zeroed after each BatchNorm of the conv blocks while training (0 = off)",
+        type=float,
+    )
+    parser.add_argument(
+        "--dense-dropout",
+        default=DENSE_DROPOUT,
+        help="share of values zeroed after the two hidden dense layers while training (0 = off)",
+        type=float,
+    )
+    parser.add_argument(
+        "--finetune-epochs",
+        default=FINETUNE_EPOCHS,
+        help="epochs at a low learning rate after early stopping, from the best epoch (0 = none)",
+        type=int,
+    )
+    parser.add_argument(
+        "--finetune-lr",
+        default=FINETUNE_LEARNING_RATE,
+        help="learning rate of those low-learning-rate epochs",
+        type=float,
+    )
     return parser.parse_args(argv)
 
 
@@ -156,7 +193,10 @@ def summary(train_history: list[dict], test_metrics: dict[str, float]) -> None:
         f"\nBest epoch: {best['epoch']} of {len(train_history)} "
         f"(validation F1 {best['val_f1']:.3f})"
     )
-    print("Test set:   " + ", ".join(f"{name} {value:.3f}" for name, value in test_metrics.items()))
+    print(
+        "Test set:   "
+        + ", ".join(f"{name} {value:.3f}" for name, value in test_metrics.items())
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -177,19 +217,21 @@ def main(argv: list[str] | None = None) -> None:
     val_inputs = make_inputs(dataset, rows_by_part["validation"])
     test_inputs = make_inputs(dataset, rows_by_part["test"])
 
-    # Seed before creating the model: its starting weights are random too.
     torch.manual_seed(args.seed)
-    model = ExoplanetCNN()
+    model = ExoplanetCNN(conv_dropout=args.conv_dropout, dense_dropout=args.dense_dropout)
 
     settings = {
         "n_bins": dataset["n_bins"],
         "n_durations": dataset["n_durations"],
         "x_extra_order": X_EXTRA_ORDER,
+        "conv_dropout": args.conv_dropout,
+        "dense_dropout": args.dense_dropout,
     }
 
     print(
         f"Training on {args.device}: {len(train_inputs['y'])} training and "
-        f"{len(val_inputs['y'])} validation KOIs, at most {args.max_epochs} epochs ..."
+        f"{len(val_inputs['y'])} validation KOIs, at most {args.max_epochs} epochs, "
+        f"then {args.finetune_epochs} at learning rate {args.finetune_lr:g} ..."
     )
 
     train_history = train(
@@ -203,6 +245,9 @@ def main(argv: list[str] | None = None) -> None:
         lr=args.lr,
         min_lr=args.min_lr,
         weight_decay=args.weight_decay,
+        finetune_epochs=args.finetune_epochs,
+        finetune_lr=args.finetune_lr,
+        bn_recalibration=args.bn_recalibration,
         seed=args.seed,
         settings=settings,
         device=args.device,

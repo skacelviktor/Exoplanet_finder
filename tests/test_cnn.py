@@ -2,8 +2,15 @@
 
 import pytest
 import torch
+from torch import nn
 
-from exoplanet_finder.model.cnn import N_CHANNELS, N_EXTRA, ExoplanetCNN
+from exoplanet_finder.model.cnn import (
+    CONV_DROPOUT,
+    DENSE_DROPOUT,
+    N_CHANNELS,
+    N_EXTRA,
+    ExoplanetCNN,
+)
 
 N_BINS = 100
 
@@ -82,6 +89,49 @@ def test_evaluation_mode_is_repeatable_and_training_mode_uses_dropout(model):
     # Assert
     assert torch.equal(eval_1, eval_2)
     assert not torch.allclose(train_1, train_2)
+
+
+def test_each_batchnorm_in_the_conv_blocks_is_followed_by_channel_dropout(model):
+    # Arrange
+    layers = list(model.conv)
+
+    # Act: the layer right after each BatchNorm.
+    after_batchnorm = [nxt for layer, nxt in zip(layers, layers[1:]) if isinstance(layer, nn.BatchNorm1d)]
+
+    # Assert
+    assert CONV_DROPOUT == pytest.approx(0.2)
+    assert len(after_batchnorm) == 4
+    for layer in after_batchnorm:
+        assert isinstance(layer, nn.Dropout1d)
+        assert layer.p == pytest.approx(CONV_DROPOUT)
+
+
+def test_dropout_rates_come_from_the_arguments_and_add_no_weights():
+    # Act
+    model = ExoplanetCNN(conv_dropout=0.1, dense_dropout=0.4)
+
+    # Assert
+    channel_rates = [m.p for m in model.modules() if isinstance(m, nn.Dropout1d)]
+    dense_rates = [m.p for m in model.modules() if isinstance(m, nn.Dropout)]
+    assert channel_rates == [pytest.approx(0.1)] * 4
+    assert dense_rates == [pytest.approx(0.4)] * 2
+    assert DENSE_DROPOUT == pytest.approx(0.3)
+    n_weights = sum(p.numel() for p in model.parameters())
+    assert n_weights == sum(p.numel() for p in ExoplanetCNN().parameters())
+
+
+def test_rates_of_zero_leave_no_randomness_in_training_mode():
+    # Arrange
+    torch.manual_seed(0)
+    model = ExoplanetCNN(conv_dropout=0.0, dense_dropout=0.0).train()
+    x_seq, x_extra = batch(16)
+
+    # Act
+    with torch.no_grad():
+        first, second = model(x_seq, x_extra), model(x_seq, x_extra)
+
+    # Assert
+    assert torch.equal(first, second)
 
 
 @pytest.mark.parametrize("value", [0.0, 20.0, -20.0])

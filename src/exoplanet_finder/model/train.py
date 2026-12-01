@@ -2,9 +2,13 @@
 
 Training uses ``BCEWithLogitsLoss`` with a class weight for planets (there
 are fewer of them), the AdamW optimizer and a cosine learning-rate schedule.
-After every epoch the model is evaluated on the validation set. The epoch
-with the highest validation F1 is saved, and training stops when F1 hasn't
-improved for ``PATIENCE`` epochs. The test set is never used here.
+After every epoch the BatchNorm averages are recomputed with dropout off
+(``recalibrate_batchnorm()``) and the model is evaluated on the validation
+set. The epoch with the highest validation F1 is saved, and the main loop
+stops when F1 hasn't improved for ``PATIENCE`` epochs. A short phase at a
+low learning rate (``FINETUNE_EPOCHS`` at ``FINETUNE_LEARNING_RATE``) then
+continues from the best epoch; one of its epochs is kept only if it beats
+the best F1. The test set is never used here.
 
 The inputs of the model are built by ``make_inputs()``: the channels scaled
 with ``scale_by_std()`` and the extra numbers in the order ``X_EXTRA_ORDER``.
@@ -28,6 +32,8 @@ WEIGHT_DECAY = 0.01
 BATCH_SIZE = 32
 MAX_EPOCHS = 100
 PATIENCE = 5
+FINETUNE_EPOCHS = 5
+FINETUNE_LEARNING_RATE = MIN_LEARNING_RATE
 
 
 def make_inputs(data: dict, rows: np.ndarray) -> dict[str, torch.Tensor]:
@@ -186,6 +192,159 @@ def evaluate(
     }
 
 
+def _train_one_epoch(
+    model: nn.Module,
+    inputs: dict[str, torch.Tensor],
+    loss_function: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    batch_size: int,
+    generator: torch.Generator,
+) -> float:
+    """Go once through the examples in a new random order and update the weights.
+
+    Puts the model in training mode (``model.train()``), draws the order with
+    ``torch.randperm(n, generator=generator)`` and, for each batch of
+    ``batch_size`` rows in that order (the last one may be smaller):
+    ``optimizer.zero_grad()``, logits ``model(x_seq, x_extra).view(-1)``,
+    ``loss_function(logits, y)``, ``backward()``, ``optimizer.step()``.
+
+    Args:
+        model: The model (changed in place).
+        inputs: ``{"x_seq", "x_extra", "y"}`` from ``make_inputs()``, already
+            on the model's device.
+        loss_function: E.g. ``BCEWithLogitsLoss(pos_weight=...)``.
+        optimizer: Updates the model's weights.
+        batch_size: Examples per weight update.
+        generator: Source of the random order; the same seed gives the same
+            order.
+
+    Returns:
+        The average of the batch losses (their sum / number of batches), as a
+        Python float.
+    """
+    model.train()
+
+    n_samples = inputs["y"].shape[0]
+
+    order = torch.randperm(n_samples, generator=generator, device=generator.device)
+
+    total_loss = 0.0
+
+    n_batches = math.ceil(n_samples / batch_size)
+
+    for start in range(0, n_samples, batch_size):
+        batch_rows = order[start : start + batch_size]
+
+        x_seq = inputs["x_seq"][batch_rows]
+        x_extra = inputs["x_extra"][batch_rows]
+        y = inputs["y"][batch_rows]
+
+        optimizer.zero_grad()
+        logits = model(x_seq, x_extra).view(-1)
+        loss = loss_function(logits, y)
+        loss.backward()
+        optimizer.step()
+
+        total_loss += loss.item()
+
+    return total_loss / n_batches
+
+
+def recalibrate_batchnorm(
+    model: nn.Module, inputs: dict[str, torch.Tensor], device: str = "cpu"
+) -> None:
+    """Recompute every BatchNorm layer's running mean and variance with dropout off.
+
+    In training mode BatchNorm collects its running averages while dropout is
+    on, but evaluation runs with dropout off, so the values reaching
+    BatchNorm differ from what it averaged (variance shift). This fixes the
+    averages:
+
+        1. ``model.eval()`` (dropout off), then for each ``nn.BatchNorm1d``:
+           ``reset_running_stats()``, ``momentum = None`` (a plain average
+           instead of a moving one) and ``.train()`` (so it collects
+           statistics).
+        2. One forward pass over all the given examples at once, inside
+           ``torch.no_grad()`` and
+           ``torch.backends.cudnn.flags(enabled=False)``. One pass gives the
+           exact mean and variance. cuDNN (NVIDIA's convolution library,
+           used on the GPU) needed over 3 GB for about 3,000 or more KOIs at
+           once on the GTX 1650 (4 GB); PyTorch's own convolution code
+           needs about 90 MB for all 5,302 training KOIs. On the CPU the
+           flag changes nothing.
+        3. Restore each BatchNorm layer's previous ``momentum`` and leave the
+           whole model in evaluation mode.
+
+    The weights don't change; only the running mean, running variance and
+    ``num_batches_tracked`` of the BatchNorm layers do.
+
+    Args:
+        model: The model (changed in place).
+        inputs: From ``make_inputs()``; use the training rows (validation or
+            test rows would leak into the model).
+        device: Where to run the model, e.g. ``"cuda"``.
+    """
+    model.eval().to(device)
+
+    momentum_by_name = {}
+    for name, module in model.named_modules():
+        if isinstance(module, nn.BatchNorm1d):
+            momentum_by_name[name] = module.momentum
+            module.reset_running_stats()
+            module.momentum = None
+            module.train()
+
+    # The output isn't needed: the pass only fills the BatchNorm statistics.
+    with torch.no_grad(), torch.backends.cudnn.flags(enabled=False):
+        model(inputs["x_seq"].to(device), inputs["x_extra"].to(device))
+
+    for name, module in model.named_modules():
+        if name in momentum_by_name:
+            module.momentum = momentum_by_name[name]
+
+    model.eval()
+
+
+def _history_row(
+    epoch: int, lr: float, train_loss: float, val_metrics: dict[str, float]
+) -> dict:
+    """One row of ``train()``'s history (see its Returns)."""
+    return {
+        "epoch": epoch,
+        "lr": lr,
+        "train_loss": train_loss,
+        "val_loss": val_metrics["loss"],
+        "val_accuracy": val_metrics["accuracy"],
+        "val_precision": val_metrics["precision"],
+        "val_recall": val_metrics["recall"],
+        "val_f1": val_metrics["f1"],
+        "val_pr_auc": val_metrics["pr_auc"],
+    }
+
+
+def _save_checkpoint(
+    path: str | Path,
+    model: nn.Module,
+    epoch: int,
+    val_metrics: dict[str, float],
+    settings: dict | None,
+) -> None:
+    """Save ``{"model_state", "epoch", "val_metrics", "settings"}`` with ``torch.save``."""
+    checkpoint = {
+        "model_state": model.state_dict(),
+        "epoch": epoch,
+        "val_metrics": val_metrics,
+        "settings": settings,
+    }
+    torch.save(checkpoint, path)
+
+
+def _load_weights(model: nn.Module, path: str | Path, device: str) -> None:
+    """Load the weights of a checkpoint from ``_save_checkpoint()`` into ``model``."""
+    checkpoint = torch.load(path, map_location=device, weights_only=True)
+    model.load_state_dict(checkpoint["model_state"])
+
+
 def train(
     model: nn.Module,
     train_inputs: dict[str, torch.Tensor],
@@ -198,6 +357,9 @@ def train(
     lr: float = LEARNING_RATE,
     min_lr: float = MIN_LEARNING_RATE,
     weight_decay: float = WEIGHT_DECAY,
+    finetune_epochs: int = FINETUNE_EPOCHS,
+    finetune_lr: float = FINETUNE_LEARNING_RATE,
+    bn_recalibration: bool = True,
     seed: int = 0,
     settings: dict | None = None,
     device: str = "cpu",
@@ -210,18 +372,25 @@ def train(
            optimizer is ``AdamW(lr, weight_decay)`` and the schedule is
            ``CosineAnnealingLR(T_max=max_epochs, eta_min=min_lr)``, stepped
            once at the end of each epoch.
-        2. Each epoch: ``model.train()``, go through the training examples
-           in a new random order (from a ``torch.Generator`` seeded with
-           ``seed``) in batches of ``batch_size`` and update the weights;
-           then ``evaluate()`` on the validation set with the same
-           ``pos_weight``.
+        2. Each epoch: ``_train_one_epoch()`` on the training examples (its
+           order comes from one ``torch.Generator`` seeded with ``seed``,
+           used for the whole training); then, if ``bn_recalibration``,
+           ``recalibrate_batchnorm()`` on the training examples; then
+           ``evaluate()`` on the validation set with the same ``pos_weight``.
         3. If validation F1 is higher than in every earlier epoch (the first
            epoch always counts), save ``{"model_state", "epoch",
            "val_metrics", "settings"}`` to ``checkpoint_path`` with
            ``torch.save``.
-        4. Stop when F1 hasn't improved for ``patience`` epochs in a row, or
-           after ``max_epochs``. Then load the saved best weights back into
-           ``model``.
+        4. Stop the main loop when F1 hasn't improved for ``patience`` epochs
+           in a row, or after ``max_epochs``. Then load the saved best
+           weights back into ``model``.
+        5. Low-learning-rate phase (skipped when ``finetune_epochs`` is 0):
+           a new ``AdamW(finetune_lr, weight_decay)`` (the old optimizer's
+           averages belong to the last epoch, not the best one) and no
+           schedule. Run ``finetune_epochs`` epochs as in step 2, each
+           checked as in step 3 against the best F1 so far; no early
+           stopping inside the phase. Epoch numbers continue after the last
+           main epoch. At the end load the saved best weights again.
 
     Args:
         model: The model to train (changed in place).
@@ -229,24 +398,31 @@ def train(
         val_inputs: From ``make_inputs()`` for the validation rows.
         checkpoint_path: Where the best model is saved (its folder is created
             if missing).
-        max_epochs: Upper limit on epochs (also the cosine schedule length).
-        patience: Epochs without a better F1 before stopping.
+        max_epochs: Upper limit on main-loop epochs (also the cosine
+            schedule length).
+        patience: Epochs without a better F1 before the main loop stops.
         batch_size: Examples per weight update.
         lr: Starting learning rate.
         min_lr: Learning rate at the end of the cosine schedule.
-        weight_decay: AdamW weight decay.
+        weight_decay: AdamW weight decay (main loop and phase).
+        finetune_epochs: Epochs of the low-learning-rate phase (0 = no phase).
+        finetune_lr: Learning rate of the phase.
+        bn_recalibration: Recompute the BatchNorm averages with dropout off
+            before each validation check.
         seed: Random seed for dropout and the order of examples, so a rerun
             gives the same training.
         settings: Extra values stored as given in the checkpoint, e.g.
-            ``n_bins``, ``n_durations`` and ``X_EXTRA_ORDER``.
+            ``n_bins``, ``n_durations``, ``X_EXTRA_ORDER`` and the dropout
+            rates.
         device: Where to train, e.g. ``"cuda"``.
 
     Returns:
-        One dict per epoch: ``epoch`` (starting at 1), ``lr`` (the learning
-        rate used in that epoch), ``train_loss`` (average loss of the
-        epoch's batches) and the validation metrics of ``evaluate()`` with
-        the prefix ``val_`` (e.g. ``val_f1``).
+        One dict per epoch (main loop, then phase): ``epoch`` (starting at
+        1), ``lr`` (the learning rate used in that epoch), ``train_loss``
+        (from ``_train_one_epoch()``) and the validation metrics of
+        ``evaluate()`` with the prefix ``val_`` (e.g. ``val_f1``).
     """
+    # Step 1: loss, optimizer, schedule and the generator for the order
     Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
 
     torch.manual_seed(seed)
@@ -255,11 +431,7 @@ def train(
 
     model.train().to(device)
 
-    train_x_seq = train_inputs["x_seq"].to(device)
-    train_x_extra = train_inputs["x_extra"].to(device)
-    train_y = train_inputs["y"].to(device)
-
-    n_samples = train_inputs["y"].shape[0]
+    train_inputs = {name: tensor.to(device) for name, tensor in train_inputs.items()}
 
     loss_function = BCEWithLogitsLoss(
         pos_weight=torch.tensor(pos_weight, dtype=torch.float32, device=device)
@@ -279,67 +451,66 @@ def train(
 
     history: list[dict] = []
 
-    n_batches = math.ceil(n_samples / batch_size)
-
+    # Steps 2-4: main loop with early stopping
     for epoch in range(max_epochs):
-        model.train()
+        train_loss = _train_one_epoch(
+            model, train_inputs, loss_function, optimizer, batch_size, generator
+        )
 
-        order = torch.randperm(n_samples, generator=generator)
-
-        total_loss = 0.0
-
-        for start in range(0, n_samples, batch_size):
-            batch_rows = order[start : start + batch_size]
-
-            x_seq = train_x_seq[batch_rows]
-            x_extra = train_x_extra[batch_rows]
-            y = train_y[batch_rows]
-
-            optimizer.zero_grad()
-            logits = model(x_seq, x_extra).view(-1)
-            loss = loss_function(logits, y)
-            loss.backward()
-            optimizer.step()
-
-            total_loss += loss.item()
+        if bn_recalibration:
+            recalibrate_batchnorm(model, train_inputs, device)
 
         val_metrics = evaluate(model, val_inputs, pos_weight=pos_weight, device=device)
 
         if epoch == 0 or val_metrics["f1"] > best_f1:
             best_f1 = val_metrics["f1"]
             epochs_without_improvement = 0
-
-            checkpoint = {
-                "model_state": model.state_dict(),
-                "epoch": epoch + 1,
-                "val_metrics": val_metrics,
-                "settings": settings,
-            }
-
-            torch.save(checkpoint, checkpoint_path)
+            _save_checkpoint(checkpoint_path, model, epoch + 1, val_metrics, settings)
         else:
             epochs_without_improvement += 1
 
         history.append(
-            {
-                "epoch": epoch + 1,
-                "lr": scheduler.get_last_lr()[0],
-                "train_loss": total_loss / n_batches,
-                "val_loss": val_metrics["loss"],
-                "val_accuracy": val_metrics["accuracy"],
-                "val_precision": val_metrics["precision"],
-                "val_recall": val_metrics["recall"],
-                "val_f1": val_metrics["f1"],
-                "val_pr_auc": val_metrics["pr_auc"],
-            }
+            _history_row(
+                epoch + 1, float(scheduler.get_last_lr()[0]), train_loss, val_metrics
+            )
         )
         scheduler.step()
 
         if epochs_without_improvement >= patience:
             break
 
+    # Step 5: low-learning-rate phase, starting from the best epoch's weights
     if Path(checkpoint_path).exists():
-        best_checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-        model.load_state_dict(best_checkpoint["model_state"])
+        _load_weights(model, checkpoint_path, device)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=finetune_lr, weight_decay=weight_decay
+    )
+
+    n_main_epochs = len(history)
+
+    for phase_epoch in range(finetune_epochs):
+        epoch_number = n_main_epochs + phase_epoch + 1
+
+        train_loss = _train_one_epoch(
+            model, train_inputs, loss_function, optimizer, batch_size, generator
+        )
+
+        if bn_recalibration:
+            recalibrate_batchnorm(model, train_inputs, device)
+
+        val_metrics = evaluate(model, val_inputs, pos_weight=pos_weight, device=device)
+
+        if val_metrics["f1"] > best_f1:
+            best_f1 = val_metrics["f1"]
+            _save_checkpoint(
+                checkpoint_path, model, epoch_number, val_metrics, settings
+            )
+
+        history.append(_history_row(epoch_number, finetune_lr, train_loss, val_metrics))
+
+    # Keep the best epoch's weights
+    if Path(checkpoint_path).exists():
+        _load_weights(model, checkpoint_path, device)
 
     return history
